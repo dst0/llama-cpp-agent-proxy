@@ -21,6 +21,6 @@
   "license": "MIT",
   "dependencies": {
     "dotenv": "^17.4.2",
-    "smol-toml": "^1.6.1"
+    "smol-toml": "^1.9.1"
   }
 }
