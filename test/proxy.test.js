@@ -680,7 +680,9 @@ runTest('Proxy should handle stalled upstream props requests', async ({ state })
     const response = await requestProxy({
         path: '/v1/models',
         method: 'GET',
-        timeout: 2000
+        // The proxy gives up on a stalled /props after its own 2000ms timeout, so the client must
+        // wait strictly longer than that or the two timers race.
+        timeout: 15000
     }, proxyPort);
 
     assert.strictEqual(response.statusCode, 200);
