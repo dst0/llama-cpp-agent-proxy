@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
-import { getAvailablePort } from './helpers.js';
+import { getAvailablePort, waitForProxyReady } from './helpers.js';
 
 const PROXY_PATH = path.resolve('index.js');
 
@@ -28,28 +28,13 @@ test('Proxy /v1/status API endpoint', async (t) => {
         }
     });
 
-    // Wait for proxy to start
-    await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => {
-            proxy.kill();
-            reject(new Error('Proxy timed out starting'));
-        }, 5000);
-
-        const check = () => {
-            http.get(`http://127.0.0.1:${proxyPort}/v1/status`, (res) => {
-                if (res.statusCode === 200) {
-                    clearTimeout(timeout);
-                    resolve();
-                } else {
-                    setTimeout(check, 100);
-                }
-                res.resume();
-            }).on('error', () => {
-                setTimeout(check, 100);
-            });
-        };
-        check();
-    });
+    // Wait for the proxy to report that it is listening (no fixed deadline)
+    try {
+        await waitForProxyReady(proxy);
+    } catch (e) {
+        proxy.kill();
+        throw e;
+    }
 
     await t.test('returns status as JSON', async () => {
         const res = await new Promise((resolve) => {

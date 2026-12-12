@@ -70,3 +70,40 @@ export function startMockUpstreamMulti(onReq, ports) {
         }
     });
 }
+
+/**
+ * Resolve once a spawned proxy process reports that it is listening.
+ *
+ * Readiness is signalled by the proxy itself ("[Proxy] Listening on ..." on stdout), not by
+ * polling with a fixed deadline, so a slow start under load only makes the wait longer instead
+ * of failing the test. It rejects as soon as the process exits or errors before becoming ready.
+ * `safetyMs` is only a backstop against a wedged process; it kills the child and rejects.
+ */
+export function waitForProxyReady(child, { safetyMs = 120000 } = {}) {
+    return new Promise((resolve, reject) => {
+        let output = '';
+        let settled = false;
+        const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            child.stdout.off('data', onData);
+            child.off('exit', onExit);
+            child.off('error', onError);
+            fn(value);
+        };
+        const onData = (chunk) => {
+            output += chunk;
+            if (output.includes('[Proxy] Listening on')) finish(resolve);
+        };
+        const onExit = (code, signal) => finish(reject, new Error(`Proxy exited before listening (code=${code}, signal=${signal}): ${output}`));
+        const onError = (err) => finish(reject, err);
+        const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            finish(reject, new Error(`Proxy did not report listening within ${safetyMs}ms: ${output}`));
+        }, safetyMs);
+        child.stdout.on('data', onData);
+        child.once('exit', onExit);
+        child.once('error', onError);
+    });
+}

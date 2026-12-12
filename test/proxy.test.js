@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Buffer } from 'node:buffer';
-import { getAvailablePort, startMockUpstream } from './helpers.js';
+import { getAvailablePort, startMockUpstream, waitForProxyReady } from './helpers.js';
 
 const TEST_LOG_FILE = path.join(os.tmpdir(), `llama-cpp-agent-proxy-test-${process.pid}.log`);
 
@@ -36,18 +36,7 @@ async function startProxy(envOverrides = {}, proxyPort, targetPort) {
         child.stdout.on('data', d => stdout += d);
         child.stderr.on('data', d => stderr += d);
 
-        const wait = new Promise((ok, fail) => {
-            const timeout = setTimeout(() => fail(new Error(`Proxy failed to start: ${stderr}`)), 5000);
-            const check = () => {
-                const req = http.get(`http://127.0.0.1:${proxyPortStr}/v1/models`, (res) => {
-                    res.destroy();
-                    clearTimeout(timeout);
-                    ok();
-                });
-                req.on('error', () => setTimeout(check, 100));
-            };
-            check();
-        });
+        const wait = waitForProxyReady(child);
         try {
             await wait;
             resolve({ child, proxyPort: proxyPortStr, getLogs: () => ({ stdout, stderr }) });
@@ -140,7 +129,7 @@ async function runTest(name, fn) {
     });
 }
 
-runTest('Proxy should flatten tool calls', async ({ state }) => {
+runTest('Proxy should keep tool definitions in the nested function structure', async ({ state }) => {
     let receivedBody = null;
     const mockUpstream = await startMockServer((req, res) => {
         let chunks = [];
@@ -166,6 +155,12 @@ runTest('Proxy should flatten tool calls', async ({ state }) => {
                 description: 'Get the weather',
                 parameters: { type: 'object', properties: {} }
             }
+        }, {
+            // Flat tool definition from other clients: must be nested for llama.cpp
+            type: 'function',
+            name: 'get_time',
+            description: 'Get the time',
+            parameters: { type: 'object', properties: {} }
         }],
         input: []
     };
@@ -177,10 +172,13 @@ runTest('Proxy should flatten tool calls', async ({ state }) => {
         body: JSON.stringify(payload)
     }, proxyPort);
 
+    // llama.cpp requires the nested "function" object (flat tools give a 500 "Missing tool function").
     assert.strictEqual(response.statusCode, 200);
-    assert.strictEqual(receivedBody.tools[0].name, 'get_weather');
     assert.strictEqual(receivedBody.tools[0].type, 'function');
-    assert.strictEqual(receivedBody.tools[0].function, undefined);
+    assert.strictEqual(receivedBody.tools[0].function.name, 'get_weather');
+    assert.strictEqual(receivedBody.tools[1].type, 'function');
+    assert.strictEqual(receivedBody.tools[1].function.name, 'get_time');
+    assert.strictEqual(receivedBody.tools[1].name, undefined);
 });
 
 runTest('Proxy should handle streaming', async ({ state }) => {
@@ -250,16 +248,16 @@ runTest('Proxy should normalize tool outputs for llama-server', async ({ state }
     assert.deepStrictEqual(receivedBody.input[0], {
         type: 'function_call_output',
         call_id: 'call_1',
-        output: [{ type: 'input_text', text: 'Sunny' }]
+        output: [{ type: 'text', text: 'Sunny' }]
     });
     assert.deepStrictEqual(receivedBody.input[1], {
         type: 'function_call_output',
         call_id: 'call_2',
-        output: [{ type: 'input_text', text: 'Done' }]
+        output: [{ type: 'text', text: 'Done' }]
     });
 });
 
-runTest('Proxy should preserve input_text parts for llama-server', async ({ state }) => {
+runTest('Proxy should normalize input_text parts to text for llama-server', async ({ state }) => {
     let receivedBody = null;
     const mockUpstream = await startMockServer((req, res) => {
         const chunks = [];
@@ -291,8 +289,9 @@ runTest('Proxy should preserve input_text parts for llama-server', async ({ stat
         })
     }, proxyPort);
 
+    // llama.cpp rejects "input_text" with 400, so the proxy normalizes it to "text".
     assert.deepStrictEqual(receivedBody.input[0].content, [
-        { type: 'input_text', text: 'hi there' }
+        { type: 'text', text: 'hi there' }
     ]);
 });
 
@@ -378,7 +377,7 @@ runTest('Proxy should drop reasoning-only assistant turns before forwarding', as
         {
             type: 'message',
             role: 'user',
-            content: [{ type: 'input_text', text: 'hello again' }]
+            content: [{ type: 'text', text: 'hello again' }]
         }
     ]);
 });
@@ -415,7 +414,9 @@ runTest('Proxy should normalize streaming assistant content', async ({ state }) 
         body: JSON.stringify({ model: 'test', stream: true, input: [] })
     }, proxyPort);
 
-    assert.ok(response.body.includes('output_text'));
+    // Streamed assistant content is flattened to a plain string.
+    assert.ok(response.body.includes('"content":"Hello from stream"'), response.body);
+    assert.ok(!response.body.includes('output_text'));
     assert.ok(response.body.includes('Hello from stream'));
     assert.ok(!response.body.includes('reasoning_text'));
 });
@@ -457,11 +458,11 @@ runTest('Proxy should normalize input images for llama-server', async ({ state }
 
     assert.deepStrictEqual(receivedBody.input[0].content, [
         { type: 'input_image', image_url: 'http://example.com/test.png' },
-        { type: 'input_text', text: 'Describe this image' }
+        { type: 'text', text: 'Describe this image' }
     ]);
 });
 
-runTest('Proxy should preserve assistant output text for llama-server', async ({ state }) => {
+runTest('Proxy should normalize assistant output text to text parts for llama-server', async ({ state }) => {
     let receivedBody = null;
     const mockUpstream = await startMockServer((req, res) => {
         let chunks = [];
@@ -497,10 +498,11 @@ runTest('Proxy should preserve assistant output text for llama-server', async ({
         })
     }, proxyPort);
 
+    // Every text-like part becomes "text"; parts without text (refusal) become empty text.
     assert.deepStrictEqual(receivedBody.input[0].content, [
-        { type: 'output_text', text: 'That was a reference to Usik.' },
-        { type: 'output_text', text: 'Keep going.' },
-        { type: 'refusal', refusal: 'Nope' }
+        { type: 'text', text: 'That was a reference to Usik.' },
+        { type: 'text', text: 'Keep going.' },
+        { type: 'text', text: '' }
     ]);
 });
 
@@ -545,7 +547,7 @@ runTest('Proxy should strip reasoning outputs', async ({ state }) => {
             type: 'message',
             role: 'assistant',
             status: 'completed',
-            content: [{ type: 'output_text', text: 'Done' }]
+            content: 'Done' // plain text, not structured parts, so clients render it correctly
         }
     ]);
 });
@@ -621,10 +623,8 @@ runTest('Proxy should normalize assistant response content', async ({ state }) =
     }, proxyPort);
 
     const json = JSON.parse(response.body);
-    assert.deepStrictEqual(json.output[0].content, [
-        { type: 'output_text', text: 'That was a reference to Usik.' },
-        { type: 'refusal', refusal: 'Nope' }
-    ]);
+    // Reasoning parts are stripped and the remaining text is returned as a plain string.
+    assert.strictEqual(json.output[0].content, 'That was a reference to Usik.');
 });
 
 runTest('Proxy should inject model metadata', async ({ state }) => {
